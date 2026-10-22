@@ -1,75 +1,371 @@
-## 1. Check current system details
-lsb_release -a
-uname -a
+###
+# Upgrade from Debian 10 (buster) to Debian 11 (bullseye)
+# Reviewed: 2026-10-22
+###
+
+# IMPORTANT
+# - Run commands as root. This is an operator checklist, NOT an unattended script.
+# - Debian 10 LTS ended on 2024-06-30; Debian 11 LTS ended on 2026-08-31.
+# - Debian 11 is now a TRANSITIONAL release. Continue separately to Debian 12
+#   (and ideally Debian 13) after validating this intermediate upgrade.
+# - Upgrade one Debian major release at a time. Never switch Buster directly to Bookworm/Trixie.
+# - Arrange a maintenance window and ensure independent hypervisor/KVM/serial-console access.
+# - Take a tested VM snapshot or full recoverable backup before modifying the system.
+# - For production databases, also perform an application-consistent database backup.
+# - Do not run this entire file as a shell script: inspect output at each checkpoint.
+# - Existing third-party packages (PHP, ISPConfig, Docker, database extensions, etc.)
+#   require individual compatibility checks; these steps cannot guarantee compatibility.
+
+### Backup BEFORE changing APT repositories or installing packages
+mkdir -p /root/debian_upgrade_10_11
+chmod 700 /root/debian_upgrade_10_11
+
+# Record original repository files, package states, and version information.
+cp -a /etc/apt /root/debian_upgrade_10_11/etc_apt_before_changes
+cat /etc/os-release > /root/debian_upgrade_10_11/os_release_before.bkp
+uname -a > /root/debian_upgrade_10_11/uname_before.bkp
+dpkg --get-selections '*' > /root/debian_upgrade_10_11/dpkg_selections_before.bkp
+dpkg-query -W -f='${binary:Package}\t${Version}\n' > /root/debian_upgrade_10_11/packages_before.tsv
+apt-mark showmanual > /root/debian_upgrade_10_11/manual_packages_before.bkp
+apt-mark showhold > /root/debian_upgrade_10_11/held_packages_before.bkp
+
+# Full /etc and package database backups (these do not replace system/application backups).
+tar -czf /root/debian_upgrade_10_11/etc_before.tar.gz /etc
+tar -czf /root/debian_upgrade_10_11/var_lib_dpkg_before.tar.gz /var/lib/dpkg
+[ -f /var/lib/apt/extended_states ] && cp -a /var/lib/apt/extended_states /root/debian_upgrade_10_11/apt_extended_states_before.bkp
+[ -f /var/lib/aptitude/pkgstates ] && cp -a /var/lib/aptitude/pkgstates /root/debian_upgrade_10_11/aptitude_pkgstates_before.bkp
+
+# Optional: save basic network/mount/firewall state for troubleshooting.
+ip -brief address > /root/debian_upgrade_10_11/network_addresses_before.bkp
+ip route > /root/debian_upgrade_10_11/network_routes_before.bkp
+findmnt -a > /root/debian_upgrade_10_11/mounts_before.bkp
+command -v nft >/dev/null 2>&1 && nft list ruleset > /root/debian_upgrade_10_11/nftables_before.bkp
+command -v iptables-save >/dev/null 2>&1 && iptables-save > /root/debian_upgrade_10_11/iptables_before.bkp
+
+### Check current system
+cat /etc/os-release
 cat /etc/debian_version
+uname -a
+dpkg --print-architecture
+lsblk -f
+df -h
+df -h /boot
+df -i
+findmnt /
+findmnt /boot
+findmnt /usr
+mount | grep ' ro[,)]'
+apt-mark showhold
+dpkg --audit
+systemctl --failed
+ss -tulpn
 
-## 2. Check for "hold" packages (these can cause issues)
-apt-mark showhold | more
-dpkg --get-selections | grep 'hold$' | more
+# Check running/installed kernel and boot setup (may differ on VPS/container systems).
+uname -r
+dpkg -l 'linux-image*' | grep '^ii'
+dpkg -l 'grub*' | grep '^ii'
 
-## 3. Unhold packages if necessary
-sudo apt-mark unhold <package_name>
-# OR
-echo '<package_name> install' | sudo dpkg --set-selections
+# Review special filesystem options: XFS barrier/nobarrier mount options must be removed.
+grep -nE '(^|[,[:space:]])(barrier|nobarrier)([,[:space:]]|$)' /etc/fstab
 
-## 4. List installed non-Debian packages (forked/third-party)
-apt list '?narrow(?installed, ?not(?origin(Debian)))'
-apt-forktracer | sort
+### Examine existing APT sources and any pinning
+# IMPORTANT: Do this before overwriting sources.list or modifying sources.list.d.
+grep -R -nE '^[[:space:]]*deb |^(URIs|Suites|Components|Enabled):' /etc/apt/sources.list /etc/apt/sources.list.d/ 2>/dev/null
+apt-cache policy
+grep -R -nE '^(APT::Default-Release|Package:|Pin:|Pin-Priority:)' /etc/apt/apt.conf.d /etc/apt/preferences /etc/apt/preferences.d 2>/dev/null
 
-## 5. Clean up the current system
+# Third-party repositories and repositories for other Debian releases must be
+# disabled MANUALLY before changing Debian releases. Preserve their original state.
+# In .list files: comment out only the relevant active 'deb' lines.
+# In .sources files: set 'Enabled: no' on the relevant stanza (add if missing).
+# This includes third-party lines within /etc/apt/sources.list.
+# DO NOT blanket-disable all .list/.sources files with sed and later enable all of them:
+# it can disable Debian sources or re-enable entries intentionally disabled before.
+# Ensure there is only one consistent set of active official Debian sources.
+
+### Configure the archived Debian 10 (buster) APT repositories
+# As of October 2026 the Debian 10 package repositories reside in the Debian archive.
+# The Buster archive's metadata is old, so disable ONLY the Release-file date
+# validity check for these specific archived sources.
+# This does NOT disable repository signature verification.
+# Retain extra Debian components only if your installed packages need them.
+# Apply the following ONLY after ensuring no conflicting active official Buster
+# entries remain in /etc/apt/sources.list.d/ or other APT source files.
+cat > /etc/apt/sources.list <<'SOURCES_BUSTER'
+deb [check-valid-until=no] https://archive.debian.org/debian buster main contrib non-free
+deb [check-valid-until=no] https://archive.debian.org/debian buster-updates main contrib non-free
+deb [check-valid-until=no] https://archive.debian.org/debian-security buster/updates main contrib non-free
+SOURCES_BUSTER
+
+# If APT reports a certificate/signature error, STOP and investigate.
+# Never use trusted=yes, AllowInsecureRepositories, or --allow-unauthenticated
+# to bypass a signature error.
 apt update
-apt upgrade --without-new-pkgs
-apt dist-upgrade
-apt --purge autoremove
-apt autoclean
-find /etc -name '.dpkg-' -o -name '.ucf-' -o -name '*.merge-error'
+apt-cache policy | head -n 60
 
-## 6. List and remove obsolete packages
-apt list '~o'
-apt purge '~o'
+### Install diagnostic and session tools
+apt install screen tmux debsums needrestart apt-forktracer debian-archive-keyring ca-certificates
+# Optional: apt install rkhunter
 
-## 7. Backup important files and configurations
-tar -cvzf ~/etc_bkp_$(date +"%Y%m%d").tar.gz /etc/
-tar -cvzf ~/var_lib_dpkg_bkp_$(date +"%Y%m%d").tar.gz /var/lib/dpkg/
-cp /var/lib/apt/extended_states ~/var_lib_apt_extended_states_$(date +"%Y%m%d").bkp
-dpkg --get-selections "*" > ~/dpkg_get_selections_$(date +"%Y%m%d").bkp
-tar -cvzf ~/var_lib_apt_pkgstates_$(date +"%Y%m%d").tar.gz /var/lib/aptitude/pkgstates/
-cp -r /etc/apt /etc/apt.$(date +"%Y%m%d").bkp
-cp /boot/vmlinuz-$(uname -r) ~/vmlinuz-$(uname -r).bkp
+### Persistent terminal and complete terminal logging
+# Start a screen session; detach with Ctrl+a then d; reconnect with:
+# screen -r debian-upgrade
+screen -S debian-upgrade
 
-## 8. Update APT sources to "bullseye"
-sed -i'.bak' 's/buster/bullseye/g' /etc/apt/sources.list
-sed -i 's/buster/bullseye/g' /etc/apt/sources.list.d/*
+# Run inside screen. The script command starts a nested shell and captures output.
+# It may record secrets typed into the terminal; the log directory is mode 0700.
+script -q -f /root/debian_upgrade_10_11/upgrade_terminal.log
 
-## 9. Manually verify sources if needed
-cat <<EOF > /etc/apt/sources.list
-deb http://deb.debian.org/debian bullseye main contrib non-free
-deb-src http://deb.debian.org/debian bullseye main contrib non-free
-deb http://deb.debian.org/debian-security bullseye-security/updates main
-deb-src http://deb.debian.org/debian-security bullseye-security/updates main
-deb http://deb.debian.org/debian bullseye-updates main
-deb-src http://deb.debian.org/debian bullseye-updates main
-EOF
+### Installed non-Debian and obsolete packages
+# Record BEFORE third-party repositories are disabled, if possible; otherwise
+# interpret results carefully because disabling them changes candidate origins.
+apt-forktracer | sort | tee /root/debian_upgrade_10_11/apt_forktracer_before.bkp
+apt list '~o' 2>&1 | tee /root/debian_upgrade_10_11/obsolete_packages_before.bkp
+# Optional (only if supported by the installed apt version):
+# apt list '?narrow(?installed, ?not(?origin(Debian)))'
 
-## 10. Perform the system upgrade
+# DO NOT purge obsolete packages automatically: this group can contain manual
+# applications, legacy PHP packages or packages from disabled repositories.
+
+### Update existing Debian 10 packages
+# Review the removal plan BEFORE any full upgrade.
 apt update
+apt -s full-upgrade | tee /root/debian_upgrade_10_11/buster_full_upgrade_simulation.log
+
+# Abort and investigate if critical server, SSH, database, networking or
+# remotely managed packages are proposed for removal.
 apt upgrade --without-new-pkgs
 apt full-upgrade
+apt clean
 
-## 11. Reboot the system
+# Inspect old configuration fragments; do not blindly delete them.
+find /etc \( -name '*.dpkg-*' -o -name '*.ucf-*' -o -name '*.merge-error' \)
+dpkg --audit
+apt-mark showhold
+
+### Review service compatibility BEFORE switching to Bullseye
+# Review what is actually installed: PHP 7.3 -> 7.4 and MariaDB 10.3 -> 10.5
+# are common Debian-default version changes during the Buster -> Bullseye upgrade.
+# Check application compatibility, database backup/rollback strategy, custom
+# repositories, mail-stack configuration, ISPConfig, Docker/containers, and
+# any Python 2-based software.
+# The Bullseye upgrade may temporarily prevent NEW SSH logins; retain the
+# established screen session and independent remote-console access.
+# If using Open vSwitch, XFS, Exim, fail2ban mail notifications, or cgroups,
+# read the Bullseye release notes and plan any required changes.
+
+### APT: switch official Debian repositories from buster to bullseye
+# Bullseye security suite is called 'bullseye-security', NOT 'bullseye/updates'.
+# Bullseye LTS ended in August 2026; the security archive was confirmed
+# available on archive.debian.org on 2026-10-04.
+# Use archived repositories in October 2026, not deb.debian.org mirrors.
+# Again, ensure there are no conflicting active Buster or third-party sources
+# anywhere under /etc/apt/sources.list.d/ or in .sources stanzas.
+cat > /etc/apt/sources.list <<'SOURCES_BULLSEYE'
+deb [check-valid-until=no] https://archive.debian.org/debian bullseye main contrib non-free
+deb [check-valid-until=no] https://archive.debian.org/debian bullseye-updates main contrib non-free
+deb [check-valid-until=no] https://archive.debian.org/debian-security bullseye-security main contrib non-free
+SOURCES_BULLSEYE
+
+# Review all active entries and any APT preferences BEFORE apt update.
+grep -R -nE '^[[:space:]]*deb |^(URIs|Suites|Components|Enabled):' /etc/apt/sources.list /etc/apt/sources.list.d/ 2>/dev/null
+apt update
+apt-cache policy | head -n 80
+apt-cache policy apt base-files libc6 openssh-server
+
+# Do not proceed if APT candidates unexpectedly come from Buster, testing,
+# unstable, or incompatible third-party releases.
+
+### Simulate the full distribution upgrade
+apt -s full-upgrade | tee /root/debian_upgrade_10_11/bullseye_full_upgrade_simulation.log
+
+# Review ALL packages proposed for removal. Do not proceed until critical
+# services and essential dependencies are accounted for.
+
+### Upgrade
+# Keep an eye on dpkg conffile prompts. Compare differences and decide whether
+# to keep local configuration, use maintainer changes, or merge manually.
+# Do not assume replacing/keeping every file is always safe.
+
+# Minimal upgrade; avoids installing/removing other packages at this stage.
+apt upgrade --without-new-pkgs
+
+# Recommended for remote SSH upgrades; can minimize the period in which
+# new SSH connections cannot be established. Ensure openssh-server is installed.
+apt install --only-upgrade openssh-server
+
+# Complete the release upgrade. Read proposed removals before confirming.
+apt full-upgrade
+
+### Sanity check (before reboot)
+dpkg --audit
+apt-mark showhold
+dpkg -l | awk '$1 ~ /^(iF|iU|iH)$/ {print}'
+apt -s -f install
+cat /etc/os-release
+cat /etc/debian_version
+
+# Repair ONLY if package configuration/dependencies are actually broken.
+# dpkg --configure -a
+# apt --fix-broken install
+
+### Pre-reboot checks
+# Verify SSH config and service; test a SECOND new SSH connection if possible.
+/usr/sbin/sshd -t
+systemctl is-active ssh
+systemctl is-enabled ssh
+
+# Check that the intended kernel, initramfs and bootloader are available.
+# For VPS, containers, custom kernels and special boot modes, adapt checks.
+uname -r
+dpkg -l 'linux-image*' | grep '^ii'
+dpkg -l 'grub*' | grep '^ii'
+ls -lh /boot
+findmnt /boot
+df -h /boot
+
+# Review networking, mounts, failed services, and space before rebooting.
+ip -brief address
+ip route
+findmnt -a
+systemctl --failed
+df -h
+df -i
+
+# Do not reboot if SSH access, boot configuration, firewall/networking,
+# storage mounts or critical services have unresolved problems.
+
+### Reboot
 reboot
 
-## 12. Post-upgrade checks and cleanup
-lsb_release -a
-uname -a
+### Verify after reboot
+cat /etc/os-release
 cat /etc/debian_version
+uname -a
+systemctl --failed
+systemctl --no-pager --full status ssh
+ss -tulpn
+needrestart
+journalctl -b -p warning --no-pager | tail -n 200
+grep -iE 'error|failed|dependency' /var/log/apt/term.log | tail -n 50
+df -h
+df -i
+
+# Check package integrity; investigate, rather than automatically treat
+# every changed file as malicious or corrupt.
+debsums -s
+
+### Verify installed server services (enable only relevant commands)
+# Web servers
+# nginx -t
+# apache2ctl configtest
+# systemctl --no-pager --full status nginx
+# systemctl --no-pager --full status apache2
+
+# PHP
+# php -v
+# php -m
+# systemctl --no-pager --full status php7.4-fpm
+
+# Database
+# systemctl --no-pager --full status mariadb
+# mariadb-upgrade
+# Test applications and actual database queries before declaring success.
+
+# Mail and spam filtering
+# systemctl --no-pager --full status postfix
+# systemctl --no-pager --full status dovecot
+# systemctl --no-pager --full status amavis
+
+# DNS
+# named-checkconf
+# systemctl --no-pager --full status bind9
+
+# Security and firewall
+# systemctl --no-pager --full status fail2ban
+# fail2ban-client status
+# nft list ruleset
+# iptables -S
+
+# Virtualization/containers
+# docker ps -a
+# virsh list --all
+
+# Verify actual end-to-end service function (web, DNS, mail delivery,
+# certificates, PHP-FPM pools, database connectivity, firewalls, etc.).
+
+### Restore external repositories ONE BY ONE
+# NEVER blindly undo all source-file comments or all 'Enabled: no' values.
+# Only re-enable repositories that were active before the upgrade AND have
+# packages explicitly compatible with Bullseye. Preserve intentionally
+# disabled entries. Update repo keys/keyrings according to the vendor.
+# Check repository suites and origin/pinning after each restoration.
+# apt update
+# apt-cache policy
+# apt -s upgrade
+# apt upgrade
+
+### Final APT checks and cleanup
 apt update
+apt -s full-upgrade
 apt full-upgrade
-apt --purge autoremove
+
+# Review removable packages; do NOT purge until the list is safe.
+apt -s autoremove
+apt list '~o'
+
+# Optional, ONLY after reviewing the proposed removals:
+# apt --purge autoremove
 apt autoclean
 
-## 13. Additional: Check installed kernel versions
-dpkg --list | grep linux-image
-# Remove old kernels if needed
-apt --purge remove linux-image-<old_version>
+### Compare packages before and after the upgrade
+dpkg-query -W -f='${binary:Package}\t${Version}\n' > /root/debian_upgrade_10_11/packages_after.tsv
 
+# Packages present before but absent afterward:
+comm -23 <(cut -f1 /root/debian_upgrade_10_11/packages_before.tsv | sort) <(cut -f1 /root/debian_upgrade_10_11/packages_after.tsv | sort)
+
+# Packages newly installed after upgrade:
+comm -13 <(cut -f1 /root/debian_upgrade_10_11/packages_before.tsv | sort) <(cut -f1 /root/debian_upgrade_10_11/packages_after.tsv | sort)
+
+# Exit the 'script' shell to finalize logging, then exit/detach screen.
+# exit
+
+###
+# Corrections recommended for the existing 11 -> 12 and 12 -> 13 guides
+###
+# 1. Make a backup BEFORE editing APT sources or upgrading the old release.
+# 2. Do not mass-disable every *.list entry; official Debian entries may be
+#    stored under sources.list.d. Do not blindly re-enable every previously
+#    disabled *.sources stanza (Enabled: no may be intentional).
+# 3. Restore external repositories selectively and only after checking that
+#    their suites and packages support the new Debian release.
+# 4. Run 'apt -s autoremove' and review its removals before any purge.
+# 5. Run 'dpkg --configure -a' / 'apt --fix-broken install' as repairs when
+#    needed, not as routine health checks.
+# 6. A dpkg 'rc' state is a residual configuration state, not an incomplete
+#    package installation; don't classify it as a broken package.
+# 7. For 11 -> 12: modify 'non-free-firmware' only in official Debian sources.
+# 8. For 12 -> 13: run 'apt modernize-sources' as a separately verified step;
+#    check that special source options and Signed-By settings survive conversion,
+#    and that all third-party repositories have been reviewed first.
+# 9. Verify the kernel, initramfs, SSH, network and boot configuration before reboot.
+# 10. Never assume third-party packages are kept or removed solely based on
+#     version suffixes (e.g. ~bullseye). Always inspect APT's actual plan.
+
+###
+# Verified reference documentation (2026-10-22)
+###
+# Debian 11 release notes:
+# https://www.debian.org/releases/bullseye/releasenotes
+# Debian 11: issues to be aware of (including SSH upgrade window):
+# https://www.debian.org/releases/bullseye/amd64/release-notes/ch-information.en.html
+# Debian old distribution archive:
+# https://www.debian.org/distrib/archive
+# https://archive.debian.org/debian/
+# https://archive.debian.org/debian-security/
+# Debian 11 LTS end-of-life announcement:
+# https://www.debian.org/News/2026/20260831
+# Debian security archive migration completed on 2026-10-04:
+# https://bugs.debian.org/cgi-bin/bugreport.cgi?bug=1147093
+# Debian 10 was moved into the archive:
+# https://lists.debian.org/debian-devel-announce/2025/06/msg00001.html
