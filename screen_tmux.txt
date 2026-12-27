@@ -1,1 +1,33 @@
+# GNU Screen and tmux: Quick Reference
 
+GNU Screen and tmux are terminal multiplexers: they let you keep shell sessions running, detach from them, and reconnect later. Both use a prefix key followed by a command: Screen uses `Ctrl-a`; tmux uses `Ctrl-b`.
+
+## GNU Screen
+
+- Start a named session: `screen -S name`
+- List sessions: `screen -ls`
+- Reattach: `screen -r name`
+- Detach a session elsewhere and reattach: `screen -d -r name`
+- Detach without stopping it: `Ctrl-a`, then `d`
+- Create a window: `Ctrl-a`, then `c`
+- Next/previous window: `Ctrl-a`, then `n` / `p`
+- List windows: `Ctrl-a`, then `"`
+- Split the display vertically/horizontally: `Ctrl-a`, then `|` / `S`; switch regions with `Ctrl-a`, then `Tab`
+- End the shell or type `exit` to close the session
+
+Useful options: `-S name` names a new session; `-ls` lists sessions; `-r name` reattaches; `-d -r name` moves a session from another terminal and reattaches.
+
+## tmux
+
+- Start a named session: `tmux new -s name`
+- List sessions: `tmux ls`
+- Attach to a session: `tmux attach -t name`
+- Detach without stopping it: `Ctrl-b`, then `d`
+- Create a window: `Ctrl-b`, then `c`
+- Next/previous window: `Ctrl-b`, then `n` / `p`
+- List and select windows: `Ctrl-b`, then `w`
+- Split into side-by-side panes / stacked panes: `Ctrl-b`, then `%` / `"`
+- Move between panes: `Ctrl-b`, then an arrow key
+- Close the current pane or window: type `exit`
+
+Useful commands and options: `new -s name` creates a named session; `ls` lists sessions; `attach -t name` attaches to one; `kill-session -t name` ends one.
